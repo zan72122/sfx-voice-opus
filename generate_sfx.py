@@ -11,6 +11,11 @@ usage:
     python3 generate_sfx.py 07 12      # regenerate only files whose id starts with 07 or 12
                                        # (manifest/SELF_CHECK are rebuilt only on a full run)
 
+Tuning: every file is one entry in SPECS (bottom of this file). Change the arguments of its
+`fn=lambda: sfx_xxx(...)` (e.g. sfx_dekita(step=0.09) for a slower glissando, base=84 for an
+octave up) or the numbers inside the sfx_* function, then re-run. Loudness, fades and the
+measurements are applied automatically, so a tweaked sound stays level-matched with the rest.
+
 Sound families (one timbre family per role):
     success  (03 04 07 08 12) : celesta / glockenspiel keyboard, ASCENDING motion, C major, twinkles
     guide    (02 05 06)       : round "bubble pop" cue (short sine chirp), dry and close
@@ -486,8 +491,11 @@ def analyze(x):
     reach = np.argmax(seg >= 0.9 * first_max) if len(seg) else 0
     L = float(np.sum(x[:, 0] ** 2))
     R = float(np.sum(x[:, 1] ** 2))
+    loud_idx = np.where(st > st.max() * undb(-20))[0]   # 50 ms RMS within 20 dB of its maximum
+    body_end = (loud_idx[-1] + w) / SR if len(loud_idx) else x.shape[0] / SR
     return {
         "duration_s": round(x.shape[0] / SR, 3),
+        "body_end_s": round(float(body_end), 3),
         "peak": round(peak, 3),
         "peak_dbfs": round(db(peak), 2),
         "rms": round(rms, 4),
@@ -952,8 +960,9 @@ SPECS = [
          intent="「そこ！そこ！」の指さし。目標を軽くつつく合図。",
          design="丸い泡ポップ（短いサイン波が18msで上向きに跳ねる）を2回『ぽこっ・ぽこっ』。2回目は4度上（ラ→レ）で少し強く、"
                 "指先で2回つつく感じ。2回目にごく小さいグロッケンの光（A6）。残響はほぼドライで近い音。",
-         layer=layer("前", "声の開始", -560, 60, -4.0,
-                     "合図→声の順。指さしアニメの『ぽんぽん』に合わせて先に鳴らし、終わって60ms後に「そこそこ！」。"
+         layer=layer("前", "声の開始", None, 60, -4.0,
+                     "合図→声の順。指さしアニメの『ぽんぽん』に合わせて先に鳴らし、本体（主要部）が終わって60ms後に"
+                     "「そこそこ！」。グロッケンの光と残響の尾（-20dB 以下）は声に薄く重なる。"
                      "重ねる場合は声の開始と同時、-7dB。")),
     dict(id="03", file="03_iikanji_v1.wav", phrase="いい感じだよ", voice="v1_genki_girl", family="成功（上行の輝き）・小",
          fn=lambda: sfx_iikanji(),
@@ -996,7 +1005,7 @@ SPECS = [
     dict(id="07", file="07_dekita_v3.wav", phrase="できた！", voice="v3_mascot", family="成功（上行の輝き）・最大",
          fn=lambda: sfx_dekita(seed=37, base=84, step=0.06, n_twinkle=4),
          intent="07 の v3（マスコット）向け。高く、速く、弾む。",
-         design="1オクターブ上（C6〜C7）・60ms 間隔の ドレミファソラシド。星は4つ。",
+         design="1オクターブ上（C6〜C7）の ドレミファソラシド、間隔 68ms→53ms（v1 より速い）。星は4つ。",
          layer=layer("後", "声の終わり", 20, 20, -4.0, "v3 の短い声にすぐ続ける。")),
     dict(id="08", file="08_ganbattane_v2.wav", phrase="がんばったね！", voice="v2_yasashii_oneesan", family="成功（上行の輝き）・温",
          fn=lambda: sfx_ganbattane(seed=8, voice="v2"),
@@ -1026,7 +1035,8 @@ SPECS = [
     dict(id="11", file="11_n_v3.wav", phrase="ん？", voice="v3_mascot", family="考え直し（木質の柔らかい音）",
          fn=lambda: sfx_n(),
          intent="最短の合いの手・気づき。",
-         design="柔らかい木の2打『ぽ・ぴ？』。2打目は5度上で、打った直後に音程が少し上がる＝『ん？』の上がり調子。0.4秒未満。",
+         design="柔らかい木の2打『ぽ・ぴ？』（90ms 間隔）。2打目は5度上で、打った直後に音程が少し上がる＝『ん？』の上がり調子。"
+                "鳴っている本体は約0.3秒（ファイルは残響込みで約0.5秒）。",
          layer=layer("後", "声の終わり", 20, 20, -6.0, "声にほぼ続けて。重ねるなら声の終わり -50ms から。")),
     dict(id="12", file="12_sugoi_v1.wav", phrase="すごい！", voice="v1_genki_girl", family="成功（上行の輝き）・驚き",
          fn=lambda: sfx_sugoi(),
@@ -1081,6 +1091,9 @@ def run(selected=None):
         y16 = wavfile.read(OUT / spec["file"])[1].astype(np.float64) / 32767  # measure what was written
         info = analyze(y16)
         info["trim_offset_s"] = round(LAST_TRIM_S, 4)
+        lay = spec["layer"]
+        if lay["位置"] == "前":   # place the measured body end exactly gap_ms before the voice onset
+            lay["開始オフセット_ms"] = -int(round(info["body_end_s"] * 1000 + lay["声との間隔_ms"]))
         for key in ("onsets_s",):
             if key in params:  # onsets as they are in the written file (leading silence trimmed)
                 params[key] = [round(o - LAST_TRIM_S, 4) for o in params[key]]
@@ -1245,6 +1258,7 @@ def write_reports(results):
             "意図": spec["intent"],
             "設計説明": spec["design"],
             "duration_s": info["duration_s"],
+            "body_end_s": info["body_end_s"],
             "peak": info["peak"],
             "peak_dbfs": info["peak_dbfs"],
             "rms": info["rms"],
@@ -1269,7 +1283,7 @@ def write_reports(results):
             "位置": "前 = 声の前 / 後 = 声の後 / 重ねる = 声と同時に鳴らす",
             "基準": "開始オフセットを測る声の時点（声の開始 / 声の終わり）",
             "開始オフセット_ms": "基準からの効果音の開始時刻（負 = 基準より前）",
-            "声との間隔_ms": "声と効果音の間の無音（負 = その分だけ重なる）",
+            "声との間隔_ms": "声と効果音の主要部（50ms RMS が最大から -20dB 以内の区間, body_end_s まで）の間の無音（負 = その分だけ重なる）",
             "推奨ゲイン_dB": "声を本セットと同じラウドネス（約 -16 LUFS）に揃えた上で、この効果音ファイルに掛けるゲイン",
         },
         "families": FAMILY_DOC,
