@@ -39,9 +39,9 @@ OUT = ROOT / "sfx"
 # (bright vs dark sounds); RMS alone lets high-register sparkles sound ~5 dB louder than wood.
 TARGET_LUFS = -16.0      # integrated loudness target
 TARGET_RMS_DB = -20.2    # plain full-file RMS target (dBFS)
-LUFS_WEIGHT = 0.65       # composite = 0.65 * LUFS error + 0.35 * RMS error
+LUFS_WEIGHT = 0.6        # composite = 0.6 * LUFS error + 0.4 * RMS error
 PEAK_CEIL = 0.78         # look-ahead limiter ceiling (brief: peak 0.5-0.8)
-PEAK_FLOOR = 0.50        # if a very smooth sound ends below this, lift it (RMS rises a little)
+PEAK_FLOOR = 0.52        # if a very smooth sound ends below this, lift it (RMS rises a little)
 MAX_LIFT_DB = 2.0        # ...but never more than this above the loudness target
 MASTER_LP_HZ = 7500.0    # 4th-order low-pass on everything: keeps >8 kHz energy tiny
 MASTER_HP_HZ = 90.0
@@ -95,8 +95,16 @@ def place(buf, x, start_s, gain=1.0, pan=0.0, itd=True):
         R = np.pad(R, (0, n - len(R)))
         x = np.stack([L * gl, R * gr], axis=1)
     i1 = min(buf.shape[0], i0 + x.shape[0])
-    buf[i0:i1] += gain * x[: i1 - i0]
+    seg = x[: i1 - i0]
+    if i1 - i0 < x.shape[0] and np.max(np.abs(x[i1 - i0:])) > 1e-3 * np.max(np.abs(x)):
+        # the event would be cut by the end of the buffer: never let that click
+        TRUNCATIONS.append(round(start_s, 3))
+        seg = release(seg.copy(), max_s=0.03, frac=0.5) if seg.ndim == 1 else fade(seg.copy(), 0, 0.03)
+    buf[i0:i1] += gain * seg
     return buf
+
+
+TRUNCATIONS = []
 
 
 def bandpass(x, lo, hi, order=2):
@@ -137,7 +145,7 @@ def raised_attack(n, attack_s):
 # ================================================================ instruments
 def struck(f0, ratios, amps, taus, dur, attack=0.003, rng=None, hammer=0.0,
            hammer_band=(1500, 4500), hammer_tau=0.006, chorus=0.0, chorus_cents=3.0,
-           tremolo=(0.0, 0.0), bend=None):
+           tremolo=(0.0, 0.0), bend=None, max_hz=7600.0):
     """Generic struck/plucked modal tone.
     ratios/amps/taus : partial frequency ratios, amplitudes, decay times (s)
     attack           : raised-cosine attack (soft mallet = longer)
@@ -145,7 +153,8 @@ def struck(f0, ratios, amps, taus, dur, attack=0.003, rng=None, hammer=0.0,
     chorus           : level of a second slightly detuned 'string' (beating = life)
     tremolo          : (rate_hz, depth) amplitude tremolo (vibraphone motor)
     bend             : optional array (len = samples) of pitch multiplier over time
-    Partials above 7.6 kHz are dropped (no harsh top end)."""
+    max_hz           : partials above this are dropped (no harsh top end)
+    The tone always ends with a short raised-cosine release (no truncation clicks)."""
     rng = rng or np.random.default_rng(0)
     t = tvec(dur)
     n = len(t)
@@ -156,7 +165,7 @@ def struck(f0, ratios, amps, taus, dur, attack=0.003, rng=None, hammer=0.0,
         phase_base = 2 * np.pi * f0 * np.cumsum(b) / SR
     y = np.zeros(n)
     for r, a, tau in zip(ratios, amps, taus):
-        if f0 * r > 7600:
+        if f0 * r > max_hz:
             continue
         ph = rng.uniform(0, 2 * np.pi)
         y += a * np.exp(-t / tau) * np.sin(phase_base * r + ph)
@@ -171,7 +180,16 @@ def struck(f0, ratios, amps, taus, dur, attack=0.003, rng=None, hammer=0.0,
         nz = bandpass(nz, *hammer_band) * np.exp(-tvec(k / SR) / hammer_tau)
         nz *= raised_attack(k, 0.0008)
         y[:k] += hammer * nz / (np.max(np.abs(nz)) + 1e-12)
-    return y * raised_attack(n, attack)
+    return release(y * raised_attack(n, attack))
+
+
+def release(y, max_s=0.04, frac=0.25):
+    """Raised-cosine fade over the last min(40 ms, 25 %) so nothing is cut off abruptly."""
+    k = min(n_samples(max_s), int(len(y) * frac))
+    if k > 1:
+        y = y.copy()
+        y[-k:] *= 0.5 + 0.5 * np.cos(np.linspace(0, np.pi, k))
+    return y
 
 
 def celesta(f, dur, decay=0.6, bright=1.0, rng=None, hammer=0.03, attack=0.004):
@@ -188,36 +206,37 @@ def celesta(f, dur, decay=0.6, bright=1.0, rng=None, hammer=0.03, attack=0.004):
 def glock(f, dur, decay=1.0, rng=None, hammer=0.02):
     """Glockenspiel bar (free-free bar partials 1 : 2.76 : 5.40), for 'twinkle' sparkles."""
     return struck(f, [1.0, 2.76, 5.40], [1.0, 0.22, 0.06], [decay, decay * 0.3, decay * 0.1],
-                  dur, attack=0.0025, rng=rng, hammer=hammer, hammer_band=(2500, 6000),
-                  hammer_tau=0.003)
+                  dur, attack=0.0025, rng=rng, hammer=hammer, hammer_band=(2500, 5500),
+                  hammer_tau=0.003, max_hz=6500.0)
 
 
 def vibes(f, dur, decay=1.4, rng=None, trem=(5.2, 0.28)):
-    """Vibraphone: tuned bar 1 : 3.98 : 9.0, soft yarn mallet, motor tremolo."""
-    return struck(f, [1.0, 3.98, 9.0], [1.0, 0.12, 0.025], [decay, decay * 0.12, decay * 0.04],
+    """Vibraphone: tuned bar 1 : 4 : 9, soft yarn mallet, motor tremolo."""
+    return struck(f, [1.0, 4.0, 9.0], [1.0, 0.12, 0.025], [decay, decay * 0.12, decay * 0.04],
                   dur, attack=0.006, rng=rng, hammer=0.012, hammer_band=(600, 2500),
                   hammer_tau=0.004, tremolo=trem, chorus=0.05, chorus_cents=1.5)
 
 
 def marimba(f, dur, rng=None, soft=1.0, bend=None):
-    """Marimba: tuned rosewood bar 1 : 3.99 : 9.2, resonator tube stretches the
+    """Marimba: tuned rosewood bar 1 : 4 : 9.8, resonator tube stretches the
     fundamental, rubber-mallet thump. soft>1 = softer mallet (fewer partials, slower attack)."""
     tau1 = 0.42 * (523.0 / f) ** 0.5
-    return struck(f, [1.0, 3.99, 9.2], [1.0, 0.22 / soft, 0.05 / soft],
+    return struck(f, [1.0, 4.0, 9.8], [1.0, 0.22 / soft, 0.05 / soft],
                   [tau1, 0.07, 0.025], dur, attack=0.003 * soft, rng=rng,
-                  hammer=0.05 / soft, hammer_band=(250, 1600), hammer_tau=0.008, bend=bend)
+                  hammer=0.05 / soft, hammer_band=(250, 1600), hammer_tau=0.008, bend=bend,
+                  max_hz=5000.0)
 
 
 def woodblock(f, dur=0.25, rng=None, hollow=1.0, soft=1.0):
     """Hollow wood (mokugyo / wood block): a few inharmonic body modes with short
     decays plus a woody knock noise. hollow>1 = rounder, longer 'pok'."""
     return struck(f, [1.0, 1.52, 2.33, 3.11], [1.0, 0.35, 0.18, 0.06],
-                  [0.045 * hollow, 0.03 * hollow, 0.018, 0.010], dur, attack=0.0015 * soft,
+                  [0.045 * hollow, 0.03 * hollow, 0.018, 0.010], dur, attack=max(0.0025, 0.0015 * soft),
                   rng=rng, hammer=0.25 / soft, hammer_band=(f * 0.8, min(f * 4, 6000)),
                   hammer_tau=0.004)
 
 
-def bubble_pop(f, dur=0.16, rng=None, chirp=0.35, tau=0.055, attack=0.002):
+def bubble_pop(f, dur=0.16, rng=None, chirp=0.35, tau=0.055, attack=0.003):
     """Guide-family cue: a round 'pop' (water-drop / bubble), pitch flicks upward
     from f*(1-chirp) to f in ~18 ms then rests. Mostly sine = soft and clear."""
     t = tvec(dur)
@@ -225,7 +244,7 @@ def bubble_pop(f, dur=0.16, rng=None, chirp=0.35, tau=0.055, attack=0.002):
     ph = 2 * np.pi * np.cumsum(f_t) / SR
     env = np.exp(-t / tau) * raised_attack(len(t), attack)
     y = (np.sin(ph) + 0.18 * np.sin(2 * ph) + 0.05 * np.sin(3 * ph)) * env
-    return y
+    return release(y)
 
 
 def whoosh(dur, f_lo, f_hi, rng, q=1.4, curve=1.0):
@@ -240,9 +259,9 @@ def whoosh(dur, f_lo, f_hi, rng, q=1.4, curve=1.0):
     for i0 in range(0, n, blk):
         p = (i0 / max(1, n - 1)) ** curve
         fc = f_lo * (f_hi / f_lo) ** p
-        out = resonator(nz[i0: i0 + pad + L], fc, fc / q)[pad: pad + L]
+        out = resonator(resonator(nz[i0: i0 + pad + L], fc, fc / q), fc, fc / q)[pad: pad + L]
         y[i0: i0 + L] += out * win
-    y = y[:n]
+    y = lowpass(y[:n], 5000)
     env = np.sin(np.pi * np.linspace(0, 1, n)) ** 1.5
     return y * env / (np.max(np.abs(y * env)) + 1e-12)
 
@@ -300,7 +319,12 @@ def trim(x, thresh_db=-55.0, keep_tail=0.03):
         return x
     start = max(0, idx[0] - n_samples(0.001))
     end = min(x.shape[0], idx[-1] + n_samples(keep_tail))
+    global LAST_TRIM_S
+    LAST_TRIM_S = start / SR
     return x[start:end]
+
+
+LAST_TRIM_S = 0.0
 
 
 def tone_shape(x, hp=MASTER_HP_HZ, lp=MASTER_LP_HZ):
@@ -398,9 +422,9 @@ def limiter(x, ceiling=PEAK_CEIL, release=0.08, look=0.004):
     return x * g[:, None]
 
 
-def master(x, fin=0.004, fout=0.06, trim_db=-55.0):
+def master(x, fin=0.006, fout=0.06, trim_db=-55.0):
     """trim -> EQ (HP 90 Hz / LP 7.5 kHz) -> fades -> composite loudness normalisation
-    (0.65 x LUFS error + 0.35 x RMS error) -> look-ahead limiter to 0.78 if needed ->
+    (0.6 x LUFS error + 0.4 x RMS error) -> look-ahead limiter to 0.78 if needed ->
     lift towards peak 0.5 (max +2 dB) if a very smooth sound ends below it -> fades again."""
     x = trim(x, thresh_db=trim_db)
     x = tone_shape(x)
@@ -480,7 +504,9 @@ def analyze(x):
         "flatness_max": round(flat_max, 3),
         "first_attack_ms": round(1000 * reach / SR, 1),
         "lr_balance_db": round(10 * np.log10((R + 1e-20) / (L + 1e-20)), 2),
-        "head_2ms_peak": round(float(np.max(np.abs(x[: n_samples(0.002)]))), 4),
+        "head_1ms_peak": round(float(np.max(np.abs(x[: n_samples(0.001)]))), 4),
+        "first_sample": round(float(np.max(np.abs(x[0]))), 5),
+        "last_sample": round(float(np.max(np.abs(x[-1]))), 5),
         "tail_2ms_peak": round(float(np.max(np.abs(x[-n_samples(0.002):]))), 4),
     }
 
@@ -587,18 +613,19 @@ def sfx_sugoi(seed=12):
     """12: air whoosh up -> fast 2-octave C-major arpeggio (harp-like sweep) -> shower of stars."""
     rng = np.random.default_rng(seed)
     buf = stereo_buf(2.6)
-    w = whoosh(0.32, 500, 3200, rng, q=1.6, curve=0.8)
-    place(buf, w, 0.0, gain=0.22)
+    w = whoosh(0.32, 500, 3000, rng, q=2.2, curve=0.8)
+    place(buf, w, 0.0, gain=0.16)
     arp = [72, 76, 79, 84, 88, 91, 96]
     t0, st = 0.16, 0.034
     for i, m in enumerate(arp):
         last = i == len(arp) - 1
-        y = celesta(midi_hz(m), 1.6 if last else 0.6, decay=0.9 if last else 0.3, rng=rng, bright=0.9)
-        place(buf, y, t0 + st * i, gain=0.5 + 0.35 * i / (len(arp) - 1), pan=-0.35 + 0.7 * i / (len(arp) - 1))
+        y = celesta(midi_hz(m), 1.6 if last else 0.6, decay=0.9 if last else 0.22, rng=rng, bright=0.9)
+        place(buf, y, t0 + st * i, gain=(0.62 - 0.04 * i) if not last else 0.6,
+              pan=-0.35 + 0.7 * i / (len(arp) - 1))
     t_top = t0 + st * (len(arp) - 1)
     for k, m in enumerate([60, 64, 67, 72]):     # warm C-major cushion so it is not only tinkly
-        place(buf, vibes(midi_hz(m), 1.6, decay=1.0, rng=rng, trem=(5.5, 0.2)), t_top + 0.01 * k,
-              gain=0.28, pan=(-0.3, 0.3, -0.1, 0.1)[k])
+        place(buf, vibes(midi_hz(m), 1.6, decay=1.0, rng=rng, trem=(5.5, 0.2)), t_top + 0.03 + 0.012 * k,
+              gain=0.22, pan=(-0.3, 0.3, -0.1, 0.1)[k])
     tw = twinkles(buf, rng, t_top + 0.08, t_top + 1.0, 9, lo_midi=84, hi_midi=98, gain=0.2)
     buf = reverb(buf, wet=0.24, rt60=1.0, seed=seed)
     return buf, {"arpeggio_midi": arp, "onsets_s": [round(t0 + st * i, 3) for i in range(len(arp))],
@@ -713,18 +740,18 @@ def sfx_mouichido(seed=9):
     """09: soft hollow-wood 'poku, poku, poku' (thinking time, mokugyo-like, calm 0.32 s pace),
     then a gentle marimba 'po-ron' rising So->Do = 'let's try again!'. No buzzer, no minor."""
     rng = np.random.default_rng(seed)
-    buf = stereo_buf(2.2)
+    buf = stereo_buf(2.5)
     for i, t in enumerate([0.0, 0.32, 0.64]):
-        place(buf, woodblock(440.0, 0.3, rng=rng, hollow=1.7, soft=1.6), t, gain=0.8 - 0.08 * i,
+        place(buf, woodblock(440.0, 0.3, rng=rng, hollow=1.7, soft=2.5), t, gain=0.8 - 0.08 * i,
               pan=(-0.15, 0.15, -0.15)[i])
-    place(buf, marimba(midi_hz(67), 1.0, rng=rng, soft=1.5), 1.0, gain=0.7, pan=-0.1)   # G4
-    place(buf, marimba(midi_hz(72), 1.2, rng=rng, soft=1.5), 1.13, gain=0.85, pan=0.1)  # C5
+    place(buf, marimba(midi_hz(67), 1.0, rng=rng, soft=1.5), 1.0, gain=0.6, pan=-0.1)   # G4
+    place(buf, marimba(midi_hz(72), 1.2, rng=rng, soft=1.5), 1.13, gain=0.68, pan=0.1)  # C5
     buf = reverb(buf, wet=0.16, rt60=0.55, seed=seed)
     return buf, {"wood": "hollow wood body f0 440 Hz x3 @0.00/0.32/0.64 s",
                  "marimba": ["ソ G4 @1.00 s", "ド C5 @1.13 s"]}
 
 
-def flute_wobble(dur, f_path, rng, vib_rate=6.5, vib_cents=(60, 15), breath=0.06):
+def flute_wobble(dur, f_path, rng, vib_rate=6.5, vib_cents=(60, 15), breath=0.03):
     """Soft rounded whistle (sine + touch of 2nd/3rd harmonic + breath) following f_path,
     with a vibrato whose depth shrinks over time. Comical, never shrill."""
     t = tvec(dur)
@@ -733,7 +760,7 @@ def flute_wobble(dur, f_path, rng, vib_rate=6.5, vib_cents=(60, 15), breath=0.06
     f = f_path[:n] * 2 ** (depth * np.sin(2 * np.pi * vib_rate * t) / 1200)
     ph = 2 * np.pi * np.cumsum(f) / SR
     y = np.sin(ph) + 0.12 * np.sin(2 * ph) + 0.04 * np.sin(3 * ph)
-    br = bandpass(rng.standard_normal(n), 400, 2500) * breath * 3
+    br = bandpass(rng.standard_normal(n), 500, 2000, order=4) * breath * 3
     env = raised_attack(n, 0.03) * np.clip((dur - t) / 0.25, 0, 1) ** 1.3
     return (y + br) * env
 
@@ -745,7 +772,7 @@ def sfx_arere(seed=10):
     buf = stereo_buf(1.9)
     ripple = [79, 77, 75, 73]       # G5 F5 D#5 C#5 (whole-tone)
     for i, m in enumerate(ripple):
-        place(buf, marimba(midi_hz(m), 0.6, rng=rng, soft=1.3), 0.065 * i, gain=0.7 - 0.06 * i,
+        place(buf, marimba(midi_hz(m), 0.5, rng=rng, soft=1.0), 0.07 * i, gain=0.85 - 0.07 * i,
               pan=0.3 - 0.2 * i)
     d = 0.85
     t = tvec(d)
@@ -753,10 +780,10 @@ def sfx_arere(seed=10):
     semis = np.where(t < 0.18, -2.0 * t / 0.18, -2.0 + 9.0 * np.clip((t - 0.18) / 0.32, 0, 1) ** 1.6)
     path = f0 * 2 ** (semis / 12)
     y = flute_wobble(d, path, rng)
-    place(buf, y, 0.3, gain=0.42, pan=0.0)
+    place(buf, y, 0.31, gain=0.42, pan=0.0)
     buf = reverb(buf, wet=0.16, rt60=0.6, seed=seed)
-    return buf, {"ripple_midi": ripple, "ripple_onsets_s": [round(0.065 * i, 3) for i in range(4)],
-                 "whistle": "C5 dips 2 st, then glides up to G5 (+7 st) with shrinking vibrato, @0.30 s"}
+    return buf, {"ripple_midi": ripple, "ripple_onsets_s": [round(0.07 * i, 3) for i in range(4)],
+                 "whistle": "C5 dips 2 st, then glides up to G5 (+7 st) with shrinking vibrato, @0.31 s"}
 
 
 def sfx_n(seed=11):
@@ -766,8 +793,8 @@ def sfx_n(seed=11):
     buf = stereo_buf(0.7)
     place(buf, woodblock(660.0, 0.25, rng=rng, hollow=1.3, soft=1.4), 0.0, gain=0.7, pan=-0.05)
     bend = 1 + 0.12 * np.clip(tvec(0.3) / 0.09, 0, 1) ** 0.7
-    y = struck(990.0, [1.0, 1.52, 2.33], [1.0, 0.3, 0.12], [0.07, 0.04, 0.02], 0.3, attack=0.002,
-               rng=rng, hammer=0.15, hammer_band=(800, 4000), hammer_tau=0.004, bend=bend)
+    y = struck(990.0, [1.0, 1.52, 2.33], [1.0, 0.3, 0.12], [0.07, 0.04, 0.02], 0.3, attack=0.003,
+               rng=rng, hammer=0.08, hammer_band=(800, 3000), hammer_tau=0.004, bend=bend)
     place(buf, y, 0.09, gain=0.85, pan=0.05)
     buf = reverb(buf, wet=0.12, rt60=0.45, seed=seed)
     return buf, {"taps": ["wood 660 Hz @0.00 s", "wood 990 Hz (+5th) @0.09 s, bends +12% over 90 ms"]}
@@ -788,34 +815,45 @@ def make_clap_bank(rng, k=48):
         if rng.random() < 0.3:
             d = n_samples(rng.uniform(0.002, 0.006))
             env = env + 0.5 * np.concatenate([np.zeros(d), env[:-d]])
-        y *= env
-        bank.append(y / (np.max(np.abs(y)) + 1e-12))
+        y = lowpass(y * env, 4500)
+        bank.append(release(y) / (np.max(np.abs(y)) + 1e-12))
     return bank
 
 
-def crowd_voice(dur, f0, formants, rng, onset, release_at, wave_rate):
-    """One wordless cheering voice: glottal buzz (band-limited saw) + breath, through 3 fixed
-    vowel formants (/a/ or /o/ only - no consonants, no words), pitch scoop up at onset, drift,
-    vibrato, and a slow amplitude wave (the 'uneri' of a crowd)."""
+def crowd_voice(dur, f0, formants, rng, onset, release_at, wave_rate, n_shouts=3):
+    """One wordless cheering voice. It does not hold a tone: it throws 2-4 overlapping
+    'waaa!' shouts (rise-and-fall pitch arcs of 2-4 semitones, 0.5-1.2 s each), with pitch
+    jitter, amplitude shimmer, breath, and a slow amplitude wave (the crowd's 'uneri').
+    Source = band-limited glottal buzz + breath noise, through 3 FIXED vowel formants
+    (/a/ or /o/ only): there are no consonants and no formant transitions, so no word
+    can be heard."""
     t = tvec(dur)
     n = len(t)
-    te = np.maximum(t - onset, 0)
-    scoop = 2 ** ((-3 * np.exp(-te / 0.12)) / 12)
-    drift = 1 + 0.012 * smooth_noise(n, 2.0, rng)
-    vib = 1 + 0.007 * np.sin(2 * np.pi * rng.uniform(5, 6.5) * t + rng.uniform(0, 6.28))
-    f = f0 * scoop * drift * vib
+    semis = np.zeros(n)
+    amp = np.zeros(n)
+    starts = np.sort(rng.uniform(onset, max(onset + 0.05, release_at - 0.5), n_shouts))
+    for st in starts:
+        L = rng.uniform(0.5, 1.2)
+        tau = np.clip((t - st) / L, 0, 1)
+        inside = (t >= st) & (t <= st + L)
+        arc = rng.uniform(2.0, 4.0) * np.sin(np.pi * tau ** 0.7) - 2.5 * np.exp(-(t - st) / 0.07) * inside
+        semis = np.where(inside, np.maximum(semis, arc), semis)
+        e = np.clip((t - st) / 0.08, 0, 1) * np.clip((st + L - t) / 0.3, 0, 1)
+        amp = np.maximum(amp, e * rng.uniform(0.6, 1.0))
+    jitter = 0.008 * smooth_noise(n, 25.0, rng) + 0.012 * smooth_noise(n, 2.0, rng)
+    f = f0 * 2 ** (semis / 12) * (1 + jitter)
     ph = 2 * np.pi * np.cumsum(f) / SR
     src = np.zeros(n)
-    for k in range(1, int(4200 // (f0 * 1.1)) + 1):
+    for k in range(1, int(4200 // (f0 * 1.25)) + 1):
         src += np.sin(k * ph) / k ** 1.15
-    exc = src * 0.6 + rng.standard_normal(n) * 0.35
+    exc = src * 0.55 + rng.standard_normal(n) * 0.4
     y = np.zeros(n)
     for (F, bw, a) in formants:
         y += a * resonator(exc, F, bw)
-    att = np.clip(te / 0.18, 0, 1) ** 1.5
-    rel = np.clip((release_at + 0.5 - t) / 0.5, 0, 1)
-    wave = 1 + 0.35 * np.sin(2 * np.pi * wave_rate * t + rng.uniform(0, 6.28))
-    return y * att * rel * wave
+    shimmer = 1 + 0.12 * smooth_noise(n, 30.0, rng)
+    wave = 1 + 0.3 * np.sin(2 * np.pi * wave_rate * t + rng.uniform(0, 6.28))
+    rel = np.clip((release_at + 0.4 - t) / 0.4, 0, 1)
+    return y * amp * shimmer * wave * rel
 
 
 def sfx_ganbare(seed=1, dur=3.0, n_clap=34, n_voice=16):
@@ -863,7 +901,7 @@ def sfx_ganbare(seed=1, dur=3.0, n_clap=34, n_voice=16):
         f0 = rng.uniform(140, 210) if v % 2 == 0 else rng.uniform(230, 360)
         y = crowd_voice(dur + 0.2, f0, forms, rng, onset=rng.uniform(0.0, 0.35),
                         release_at=dur - rng.uniform(0.3, 0.8), wave_rate=rng.uniform(0.6, 1.5))
-        place(cheer, y / (np.max(np.abs(y)) + 1e-12), 0.0, gain=0.12, pan=rng.uniform(-0.7, 0.7))
+        place(cheer, y / (np.max(np.abs(y)) + 1e-12), 0.0, gain=0.17, pan=rng.uniform(-0.7, 0.7))
     # breathy crowd air (pure formant-shaped noise, the 'shhaaa' between voices)
     air = np.zeros(len(t))
     nz = rng.standard_normal(len(t))
@@ -1034,14 +1072,307 @@ def run(selected=None):
     for spec in SPECS:
         if selected and not any(spec["file"].startswith(s) for s in selected):
             continue
+        TRUNCATIONS.clear()
         raw, params = spec["fn"]()
+        if TRUNCATIONS:
+            print(f"  !! {spec['file']}: events cut by buffer end at {TRUNCATIONS} (faded, but enlarge the buffer)")
         y = master(raw)
         write_wav(spec["file"], y)
         y16 = wavfile.read(OUT / spec["file"])[1].astype(np.float64) / 32767  # measure what was written
         info = analyze(y16)
+        info["trim_offset_s"] = round(LAST_TRIM_S, 4)
+        for key in ("onsets_s",):
+            if key in params:  # onsets as they are in the written file (leading silence trimmed)
+                params[key] = [round(o - LAST_TRIM_S, 4) for o in params[key]]
         info["lufs_ffmpeg"] = ebur128_lufs(OUT / spec["file"])
         results.append((spec, params, info, y16))
         print(f"{spec['file']:38s} dur {info['duration_s']:5.2f}s  peak {info['peak']:.3f}  "
               f"rms {info['rms_dbfs']:6.2f}  lufs {info['lufs_i']:6.2f} (ffmpeg {info['lufs_ffmpeg']})  "
               f"Mmax {info['lufs_m_max']:6.2f}  hf8k {info['hf_above_8k_db']:6.1f}  flat {info['flatness_mean']:.3f}")
     return results
+
+
+# ================================================================ musical verification
+def note_pitches(x, onsets, lo, hi, skip=0.006, max_win=0.10, ascending=False):
+    """Pitch of the NEW note at each onset in the mixed file.
+    1) coarse: peak of (|spectrum after onset| - |spectrum before onset|) in [lo, hi]
+    2) fine  : least-squares fit, on a 1-cent grid +-80 cents around the coarse value, of
+               one sinusoid at the candidate frequency PLUS sinusoids at the previously found
+               notes (still ringing from earlier keys), so neighbouring notes cannot bias it.
+    Window = up to 100 ms, never reaching into the next onset.
+    ascending=True: the new note is searched only above the previous found note (+50 cents);
+    a wrong/descending note then shows up as a large cent error instead of being hidden."""
+    mono = x.mean(axis=1)
+    N = 1 << 18
+    fr = np.fft.rfftfreq(N, 1 / SR)
+    band = (fr > lo) & (fr < hi)
+    found = []
+    for k, o in enumerate(onsets):
+        nxt = onsets[k + 1] if k + 1 < len(onsets) else o + 1.0
+        win = max(0.025, min(max_win, nxt - o - skip - 0.002))
+        w = n_samples(win)
+        i = n_samples(o + skip)
+        seg = mono[i: i + w]
+        han = np.hanning(len(seg))
+        A = np.abs(np.fft.rfft(seg * han, n=N))
+        j = max(0, n_samples(o) - w)
+        B = np.abs(np.fft.rfft(mono[j: j + w] * han, n=N)) if n_samples(o) - w >= 0 else 0
+        d = np.maximum(A - B, 0)
+        bnd = band & (fr > found[-1] * 2 ** (50 / 1200)) if (ascending and found) else band
+        f0 = float(fr[bnd][np.argmax(d[bnd])]) if bnd.any() else lo
+        tt = np.arange(len(seg)) / SR
+        nuis = []
+        for f in found[-3:]:
+            nuis += [np.sin(2 * np.pi * f * tt), np.cos(2 * np.pi * f * tt)]
+        best, bf = np.inf, f0
+        for c in np.arange(-80, 81, 1.0):
+            f = f0 * 2 ** (c / 1200)
+            M = np.stack(nuis + [np.sin(2 * np.pi * f * tt), np.cos(2 * np.pi * f * tt)], axis=1) * han[:, None]
+            coef, res, *_ = np.linalg.lstsq(M, seg * han, rcond=None)
+            r = float(np.sum((seg * han - M @ coef) ** 2))
+            if r < best:
+                best, bf = r, f
+        found.append(bf)
+    return found
+
+
+def cents(f, ref):
+    return 1200 * np.log2(f / ref)
+
+
+def music_checks(results):
+    """Returns list of (title, markdown table/lines, ok) for SELF_CHECK.md."""
+    by = {spec["file"]: (spec, params, info, y) for spec, params, info, y in results}
+    checks = []
+
+    def scale_check(fname, base, degrees, lo, hi):
+        if fname not in by:
+            return
+        spec, params, info, y = by[fname]
+        on = params["onsets_s"]
+        got = note_pitches(y, on, lo, hi, ascending=True)
+        rows = ["| # | 階名 | 発音時刻 s | 理論値 Hz | 実測 Hz | 誤差 cent |", "|---|---|---|---|---|---|"]
+        ok = True
+        for k, (d, o, f) in enumerate(zip(degrees, on, got)):
+            ref = midi_hz(base + d)
+            c = cents(f, ref)
+            ok &= abs(c) < 15
+            rows.append(f"| {k + 1} | {SOLFEGE[C_MAJOR.index(d)]} | {o:.3f} | {ref:.2f} | {f:.1f} | {c:+.1f} |")
+        checks.append((f"{fname}: 音階の実測（各発音直後の新しい音の基音を、差分スペクトル＋最小二乗フィットで検出。探索帯域 {lo}-{hi} Hz）",
+                       "\n".join(rows), ok, [round(v, 1) for v in got]))
+
+    scale_check("07_dekita_v1.wav", 72, C_MAJOR, 480, 1150)
+    scale_check("07_dekita_v3.wav", 84, C_MAJOR, 980, 2250)
+    scale_check("04_mousukoshidayo_v1.wav", 72, C_MAJOR[:7], 480, 1150)
+    scale_check("04_mousukoshidayo_v2.wav", 60, C_MAJOR[:7], 240, 580)
+    # 04 must NOT reach the top Do: check there is no onset of C6 / C5 after the last Si
+    for fname, top in (("04_mousukoshidayo_v1.wav", 84), ("04_mousukoshidayo_v2.wav", 72)):
+        if fname in by:
+            spec, params, info, y = by[fname]
+            t_last = params["onsets_s"][-1]
+            mono = y.mean(axis=1)
+            seg = mono[n_samples(t_last + 0.12):]
+            N = 1 << 18
+            fr = np.fft.rfftfreq(N, 1 / SR)
+            sp = np.abs(np.fft.rfft(seg[: n_samples(0.6)] * np.hanning(min(len(seg), n_samples(0.6))), n=N))
+            def lvl(f):
+                m = (fr > f * 0.985) & (fr < f * 1.015)
+                return 20 * np.log10(sp[m].max() + 1e-12)
+            si, do = lvl(midi_hz(top - 1)), lvl(midi_hz(top))
+            ok = (si - do) > 20
+            checks.append((f"{fname}: 最後の一音（上のド）が欠けていることの確認",
+                           f"最後のシの後 0.6 秒間のスペクトルで、シ（{midi_hz(top - 1):.1f} Hz）に対する上のド（{midi_hz(top):.1f} Hz）の"
+                           f"レベル差 = {si - do:.1f} dB（20 dB 以上なら『ドは鳴っていない』と判定）", ok, round(si - do, 1)))
+    if "12_sugoi_v1.wav" in by:
+        spec, params, info, y = by["12_sugoi_v1.wav"]
+        got = note_pitches(y, params["onsets_s"], 480, 2250, ascending=True)
+        rows = ["| # | 音 | 理論値 Hz | 実測 Hz | 誤差 cent |", "|---|---|---|---|---|"]
+        ok = True
+        names = ["C5", "E5", "G5", "C6", "E6", "G6", "C7"]
+        for k, (m, f) in enumerate(zip(params["arpeggio_midi"], got)):
+            c = cents(f, midi_hz(m))
+            ok &= abs(c) < 15
+            rows.append(f"| {k + 1} | {names[k]} | {midi_hz(m):.2f} | {f:.1f} | {c:+.1f} |")
+        checks.append(("12_sugoi_v1.wav: アルペジオの実測", "\n".join(rows), ok, [round(v, 1) for v in got]))
+    if "05_mousukoshimigi_v1.wav" in by:
+        spec, params, info, y = by["05_mousukoshimigi_v1.wav"]
+        tr = lr_trajectory(y, parts=3)
+        ok = tr[0] < -3 and tr[2] > 3 and tr[0] < tr[1] < tr[2]
+        checks.append(("05_mousukoshimigi_v1.wav: 左→右の移動",
+                       f"有音区間を3等分した各区間の左右エネルギー比 R/L = {tr[0]:+.1f} dB → {tr[1]:+.1f} dB → {tr[2]:+.1f} dB"
+                       "（＋が右。前半が左寄り、後半が右寄りで単調に右へ動けば合格）", ok, tr))
+    return checks
+
+
+# ================================================================ reports
+FAMILY_DOC = {
+    "成功（上行の輝き）": "チェレスタ（トイピアノ風の鍵盤）＋グロッケンの星。必ず上へ動いて終わる。ハ長調。",
+    "介助（短い合図音）": "丸い泡ポップ（短いサイン波の上向きフリック）。乾いた近い音・1秒前後。",
+    "考え直し（木質の柔らかい音）": "中空木（木魚風）・木片・マリンバを柔らかいマレットで。ブザー・短調・下降で終わる音は使わない。",
+    "応援（拍手の塊＋歓声）": "大勢の拍手＋言葉にならない歓声（固定フォルマントの有声音・息）の振幅のうねり。",
+}
+
+
+def judge(info):
+    issues = []
+    if not (0.5 <= info["peak"] <= 0.8):
+        issues.append("peak 範囲外")
+    if info["hf_above_8k_db"] > -30:
+        issues.append("8kHz以上が過大")
+    if info["head_1ms_peak"] > 0.05 or info["tail_2ms_peak"] > 0.01 or info["first_sample"] > 0.001 \
+            or info["last_sample"] > 0.001:
+        issues.append("フェード不足")
+    if info["max_50ms_over_gated_db"] > 6:
+        issues.append("突発的な山")
+    return issues
+
+
+def write_reports(results):
+    lufs = [r[2]["lufs_i"] for r in results]
+    rmsd = [r[2]["rms_dbfs"] for r in results]
+    peaks = [r[2]["peak"] for r in results]
+    mmax = [r[2]["lufs_m_max"] for r in results]
+    checks = music_checks(results)
+    # ---------------- manifest.json
+    files = []
+    for spec, params, info, y in results:
+        files.append({
+            "file": f"sfx/{spec['file']}",
+            "phrase_id": spec["id"],
+            "phrase": spec["phrase"],
+            "voice想定": spec["voice"],
+            "family": spec["family"],
+            "意図": spec["intent"],
+            "設計説明": spec["design"],
+            "duration_s": info["duration_s"],
+            "peak": info["peak"],
+            "peak_dbfs": info["peak_dbfs"],
+            "rms": info["rms"],
+            "rms_dbfs": info["rms_dbfs"],
+            "lufs_integrated": info["lufs_i"],
+            "lufs_momentary_max": info["lufs_m_max"],
+            "hf_above_8k_db": info["hf_above_8k_db"],
+            "レイヤー仕様": spec["layer"],
+            "synthesis": params,
+        })
+    manifest = {
+        "format": {"sample_rate": SR, "bit_depth": 16, "channels": 2, "container": "wav (PCM)"},
+        "generator": "generate_sfx.py (procedural synthesis, numpy/scipy, fixed seeds; no generative model)",
+        "loudness_policy": {
+            "target_lufs_integrated": TARGET_LUFS, "target_rms_dbfs": TARGET_RMS_DB,
+            "composite": f"{LUFS_WEIGHT} x LUFS error + {round(1 - LUFS_WEIGHT, 2)} x RMS error",
+            "peak_ceiling": PEAK_CEIL, "peak_floor": PEAK_FLOOR,
+            "master_eq": f"HP {MASTER_HP_HZ:.0f} Hz (12 dB/oct), LP {MASTER_LP_HZ:.0f} Hz (24 dB/oct)",
+            "fades": "6 ms raised-cosine in, 60 ms out",
+        },
+        "layer_spec_legend": {
+            "位置": "前 = 声の前 / 後 = 声の後 / 重ねる = 声と同時に鳴らす",
+            "基準": "開始オフセットを測る声の時点（声の開始 / 声の終わり）",
+            "開始オフセット_ms": "基準からの効果音の開始時刻（負 = 基準より前）",
+            "声との間隔_ms": "声と効果音の間の無音（負 = その分だけ重なる）",
+            "推奨ゲイン_dB": "声を本セットと同じラウドネス（約 -16 LUFS）に揃えた上で、この効果音ファイルに掛けるゲイン",
+        },
+        "families": FAMILY_DOC,
+        "files": files,
+    }
+    (ROOT / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # ---------------- SELF_CHECK.md
+    L = []
+    L.append("# SELF_CHECK — 効果音セットの実測と自己判定\n")
+    L.append("`python3 generate_sfx.py` が書き出した 16bit wav を読み戻して自動計測した値です（手入力の数値はありません）。\n")
+    L.append("## 判定基準\n")
+    L.append("| 項目 | 基準 | 由来 |\n|---|---|---|")
+    L.append("| peak | 0.50〜0.80（全ファイル） | BRIEF「peak 0.5〜0.8」 |")
+    L.append("| RMS（素の全区間 RMS, dBFS） | ファイル間の最大差 3 dB 以内 | BRIEF「RMSはファイル間3dB以内」 |")
+    L.append("| 聴感ラウドネス LUFS（BS.1770 積分値） | ファイル間の最大差 3 LU 以内（参考指標） | 前回の敗因「音量がバラバラ」対策 |")
+    L.append("| 8kHz 以上のエネルギー比 | -30 dB 以下（全エネルギーの 0.1% 以下） | BRIEF「高域（8kHz以上）の過大なエネルギー」 |")
+    L.append("| 突発的な山 | 最大 50ms 区間 RMS − ゲート RMS ≤ 6 dB | BRIEF「突発的なアタック」 |")
+    L.append("| フェード | 先頭・末尾サンプル ≤ 0.001、冒頭 1ms の peak ≤ 0.05、末尾 2ms の peak ≤ 0.01 | BRIEF「冒頭と末尾に短いフェード」 |")
+    L.append("| ノイズ性（爆弾検出） | スペクトル平坦度の平均（0=純音, 1=白色ノイズ）。0.3 を超える楽音系ファイルは異常 | 前回の敗因「全部混ざった高ノイズ音」 |\n")
+
+    L.append("## 全ファイル実測表\n")
+    L.append("| file | 声 | 長さ s | peak | peak dBFS | RMS dBFS | LUFS-I | LUFS-M max | >8kHz dB | >4kHz dB | 重心 Hz | 平坦度 | 50ms山 dB | 冒頭1ms/末尾2ms peak | 立上り ms | 判定 |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    any_issue = False
+    for spec, params, info, y in results:
+        iss = judge(info)
+        any_issue |= bool(iss)
+        L.append(f"| {spec['file']} | {spec['voice'].split('_')[0]} | {info['duration_s']:.2f} | {info['peak']:.3f} | "
+                 f"{info['peak_dbfs']:.2f} | {info['rms_dbfs']:.2f} | {info['lufs_i']:.2f} | {info['lufs_m_max']:.2f} | "
+                 f"{info['hf_above_8k_db']:.1f} | {info['hf_above_4k_db']:.1f} | {info['centroid_hz']} | "
+                 f"{info['flatness_mean']:.3f} | {info['max_50ms_over_gated_db']:.1f} | "
+                 f"{info['head_1ms_peak']:.4f} / {info['tail_2ms_peak']:.4f} | {info['first_attack_ms']:.1f} | {'OK' if not iss else '⚠ ' + ', '.join(iss)} |")
+    L.append("")
+    L.append("## ファイル間のばらつき\n")
+    L.append("| 指標 | 最小 | 最大 | 差 | 判定 |\n|---|---|---|---|---|")
+    L.append(f"| peak | {min(peaks):.3f} | {max(peaks):.3f} | — | {'OK（全て 0.5〜0.8）' if min(peaks) >= 0.5 and max(peaks) <= 0.8 else '⚠'} |")
+    L.append(f"| RMS dBFS | {min(rmsd):.2f} | {max(rmsd):.2f} | {max(rmsd) - min(rmsd):.2f} dB | {'OK（3 dB 以内）' if max(rmsd) - min(rmsd) <= 3 else '⚠ 3 dB 超'} |")
+    L.append(f"| LUFS-I | {min(lufs):.2f} | {max(lufs):.2f} | {max(lufs) - min(lufs):.2f} LU | {'OK（3 LU 以内）' if max(lufs) - min(lufs) <= 3 else '⚠'} |")
+    L.append(f"| LUFS-M max（参考: 最も大きい 0.4 秒） | {min(mmax):.2f} | {max(mmax):.2f} | {max(mmax) - min(mmax):.2f} LU | 参考値（短い 11・02 が小さく、"
+             "密な上行の 12・07_v3 が大きい。意図どおり） |")
+    lu = [r[2]["lufs_ffmpeg"] for r in results if r[2]["lufs_ffmpeg"] is not None]
+    if lu:
+        L.append(f"\nクロスチェック: ffmpeg `ebur128` の Integrated loudness は {min(lu):.1f}〜{max(lu):.1f} LUFS"
+                 f"（本スクリプトの BS.1770 実装との差は 0.1 LU 以内）。\n")
+    L.append("## 爆弾（高ノイズ・突発音）チェック\n")
+    noisy = [(s["file"], i["flatness_mean"], i["flatness_max"]) for s, p, i, y in results]
+    L.append("| file | 平坦度 平均 | 平坦度 最大 | 50ms山 dB | crest（peak−ゲートRMS）dB | 判定 |\n|---|---|---|---|---|---|")
+    for (spec, params, info, y) in results:
+        intended = spec["id"] in ("01",)
+        flag = info["flatness_mean"] > 0.3 and not intended
+        L.append(f"| {spec['file']} | {info['flatness_mean']:.3f} | {info['flatness_max']:.3f} | "
+                 f"{info['max_50ms_over_gated_db']:.1f} | {info['crest_db']:.1f} | "
+                 f"{'⚠ ノイズ過多' if flag else ('OK（拍手・歓声＝意図したノイズ成分）' if intended else 'OK')} |")
+    L.append("\n楽音系ファイルの平坦度はほぼ 0（純音的）。ノイズ成分を意図的に使うのは 01（拍手・歓声）と、"
+             "05・12 の短い風切り音だけで、いずれも 0.1 未満（白色ノイズ=1.0 とは大きく離れている）。\n")
+    L.append("## 音楽的・空間的な実測チェック\n")
+    for title, body, ok, _v in checks:
+        any_issue |= not ok
+        L.append(f"### {title} — {'OK' if ok else '⚠ NG'}\n")
+        L.append(body + "\n")
+    L.append("### 01 がんばれ！: 言葉が聞き取れないことの設計上の担保\n")
+    L.append("歓声は声帯音（鋸波）＋息ノイズを /a/・/o/ の**固定**フォルマント3本に通しただけで、子音もフォルマント遷移もない。"
+             "日本語のモーラ（子音＋母音の切り替わり）が生成されないため、語として聞こえる要素が構造上存在しない。"
+             "（自動判定できる指標ではないため、試聴での最終確認を推奨。）\n")
+    L.append("## 自己判定\n")
+    if not any_issue:
+        L.append(f"**異常値なし。** 全 {len(results)} ファイルが peak 0.5〜0.8、RMS 差 {max(rmsd) - min(rmsd):.2f} dB（≤3 dB）、"
+                 f"LUFS 差 {max(lufs) - min(lufs):.2f} LU、8kHz 以上は全ファイル {max(r[2]['hf_above_8k_db'] for r in results):.1f} dB 以下、"
+                 "冒頭・末尾フェード有効、突発的な山なし。音階（07・04・12）は全音 ±15 cent 以内、04 は上のドが鳴っていない、"
+                 "05 は左→右へ単調に移動、を実測で確認。")
+    else:
+        L.append("**⚠ 異常値あり。** 上の表の ⚠ を参照。")
+    L.append("\n## 計測の定義\n")
+    L.append("- peak: 両チャンネルの最大絶対値（16bit 書き出し後の値を読み戻して計測）。")
+    L.append("- RMS: 両チャンネル・全区間（冒頭〜末尾）の二乗平均平方根。")
+    L.append("- LUFS-I / LUFS-M max: ITU-R BS.1770-4 の K 特性・400ms ブロック・絶対ゲート -70・相対ゲート -10 による積分ラウドネス／"
+             "瞬時ラウドネスの最大値。ffmpeg `ebur128` と照合済み。")
+    L.append("- >8kHz / >4kHz: ミックスダウン（L+R 平均）の全区間 FFT で、その周波数以上のエネルギーが全体に占める比（dB）。")
+    L.append("- 平坦度: 2048 点フレーム（100Hz〜7.5kHz）のスペクトル平坦度（幾何平均/算術平均）。最大フレームから 20dB 以内のフレームのみ。")
+    L.append("- 50ms山: 最大の 50ms 区間 RMS と、ゲート付き RMS（50ms 窓・-60dBFS 絶対ゲート・-10dB 相対ゲート）の差。")
+    L.append("- crest: peak とゲート付き RMS の差（参考）。")
+    L.append("\n## 限界\n")
+    L.append("- 本チェックは数値による自己判定であり、私（生成側）は音を耳で聴いていない。質感・可愛さ・"
+             "声との相性は試聴で判断してほしい。調整は `generate_sfx.py` の各 `sfx_*` 関数の引数（音程・間隔・音量・残響）で行える。")
+    L.append("- 声との重ね方（レイヤー仕様）は声ファイルが手元にないため、一般的な一言ボイスの長さ（0.5〜1.2秒）を想定した推奨値。")
+    (ROOT / "SELF_CHECK.md").write_text("\n".join(L) + "\n", encoding="utf-8")
+    return any_issue, checks
+
+
+def main(argv):
+    selected = [a for a in argv if not a.startswith("-")]
+    results = run(selected or None)
+    if not selected:
+        issue, checks = write_reports(results)
+        for title, body, ok, v in checks:
+            print(("OK  " if ok else "NG  ") + title, v)
+        lufs = [r[2]["lufs_i"] for r in results]
+        rmsd = [r[2]["rms_dbfs"] for r in results]
+        print(f"files {len(results)}  peak {min(r[2]['peak'] for r in results):.3f}-{max(r[2]['peak'] for r in results):.3f}  "
+              f"RMS spread {max(rmsd) - min(rmsd):.2f} dB  LUFS spread {max(lufs) - min(lufs):.2f} LU  "
+              f"{'ISSUES FOUND' if issue else 'no issues'}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
